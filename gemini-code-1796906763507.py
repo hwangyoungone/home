@@ -228,9 +228,10 @@ with st.sidebar:
 st.title("🖨️ 복사기 임대 토너 예측 · 청구 정산")
 st.caption("주 5일(월~금) + 설·추석 명절 및 모든 대체공휴일 제외 | 잔량 10% 도달 알림 | 초과단가 흑백 10원 / 칼라 100원")
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📊 예측·정산 현황",
     "📝 현장 점검 입력",
+    "📈 사용량·토너 추이 그래프",
     "🏢 거래처·기기 등록",
     "📅 공휴일·휴무 관리"
 ])
@@ -396,11 +397,11 @@ with tab2:
         company_names = sorted(list({r[1] for r in client_rows}))
         col_sel1, col_sel2 = st.columns(2)
         with col_sel1:
-            sel_company = st.selectbox("1️⃣ 거래처 선택", company_names)
+            sel_company = st.selectbox("1️⃣ 거래처 선택", company_names, key="input_company")
 
         company_devices = {r[2]: (r[0], r[3]) for r in client_rows if r[1] == sel_company}
         with col_sel2:
-            sel_device = st.selectbox("2️⃣ 기기(모델명/설치위치) 선택", list(company_devices.keys()))
+            sel_device = st.selectbox("2️⃣ 기기(모델명/설치위치) 선택", list(company_devices.keys()), key="input_device")
 
         cid, margin = company_devices[sel_device]
         full_label = f"{sel_company} [{sel_device}]"
@@ -475,9 +476,103 @@ with tab2:
                         st.rerun()
 
 # ==============================================================================
-# 탭 3: 거래처 및 다중 기기(모델명/설치위치) 관리 + 철수 기기 삭제
+# 탭 3: 거래처별 흑백/칼라 사용량 변화 및 토너 잔량 추이 그래프
 # ==============================================================================
 with tab3:
+    st.subheader("📈 거래처별 사용량 변화 및 토너 잔량 추이 그래프")
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, device_label, base_bw, base_color FROM clients ORDER BY name, device_label")
+    chart_clients = cur.fetchall()
+    conn.close()
+
+    if not chart_clients:
+        st.info("등록된 거래처가 없습니다. **[🏢 거래처·기기 등록]** 탭에서 먼저 등록해 주세요.")
+    else:
+        g_companies = sorted(list({r[1] for r in chart_clients}))
+        g_col1, g_col2 = st.columns(2)
+        with g_col1:
+            g_sel_comp = st.selectbox("1️⃣ 조회할 거래처 선택", g_companies, key="graph_company")
+        g_devices = {r[2]: (r[0], r[3], r[4]) for r in chart_clients if r[1] == g_sel_comp}
+        with g_col2:
+            g_sel_dev = st.selectbox("2️⃣ 기기(모델명/설치위치) 선택", list(g_devices.keys()), key="graph_device")
+
+        g_cid, g_base_bw, g_base_col = g_devices[g_sel_dev]
+
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT check_date, cnt_bw, cnt_color, toner_k, toner_c, toner_m, toner_y
+            FROM check_logs WHERE client_id = ? ORDER BY check_date ASC, id ASC
+        """, (g_cid,))
+        history_rows = cur.fetchall()
+        conn.close()
+
+        if len(history_rows) < 1:
+            st.warning(f"**{g_sel_comp} [{g_sel_dev}]** 기기의 점검 기록이 아직 없습니다.")
+        else:
+            # 날짜별 구간 사용량 및 토너 추이 데이터 가공
+            records = []
+            for idx, r in enumerate(history_rows):
+                c_date, c_bw, c_col, tk, tc, tm, ty = r
+                if idx == 0:
+                    used_bw = 0
+                    used_col = 0
+                else:
+                    prev_r = history_rows[idx - 1]
+                    used_bw = max(0, c_bw - prev_r[1])
+                    used_col = max(0, c_col - prev_r[2])
+
+                records.append({
+                    "점검일자": c_date,
+                    "흑백 누적카운터": c_bw,
+                    "칼라 누적카운터": c_col,
+                    "흑백 사용량(매)": used_bw,
+                    "칼라 사용량(매)": used_col,
+                    "K(검정) %": tk,
+                    "C(파랑) %": tc,
+                    "M(빨강) %": tm,
+                    "Y(노랑) %": ty,
+                })
+
+            df_hist = pd.DataFrame(records)
+
+            # 동일한 날짜에 2회 이상 입력된 경우를 대비한 고유 라벨 생성
+            if df_hist["점검일자"].duplicated().any():
+                df_hist["표시라벨"] = [f"{d} (#{i+1})" for i, d in enumerate(df_hist["점검일자"])]
+            else:
+                df_hist["표시라벨"] = df_hist["점검일자"]
+
+            st.divider()
+
+            # 1) 구간별 흑백 / 칼라 사용량 변화 그래프
+            st.markdown(f"#### 1️⃣ [{g_sel_comp} - {g_sel_dev}] 점검 구간별 흑백 · 칼라 사용량(매) 변화")
+            if len(history_rows) < 2:
+                st.caption("※ 사용량 변화는 점검 기록이 2회 이상 누적되어야 구간별 사용량이 표시됩니다.")
+            df_usage_chart = df_hist.set_index("표시라벨")[["흑백 사용량(매)", "칼라 사용량(매)"]]
+            st.bar_chart(df_usage_chart, color=["#333333", "#e63946"])
+
+            st.divider()
+
+            # 2) 색상별 토너 잔량(%) 추이 그래프
+            st.markdown(f"#### 2️⃣ [{g_sel_comp} - {g_sel_dev}] 색상별 토너 잔량(%) 소진 및 교체 추이")
+            df_toner_chart = df_hist.set_index("표시라벨")[["K(검정) %", "C(파랑) %", "M(빨강) %", "Y(노랑) %"]]
+            st.line_chart(df_toner_chart, color=["#1d1d1f", "#0096c7", "#e63946", "#ffb703"])
+
+            st.divider()
+
+            # 3) 전체 누적 점검 이력 데이터 테이블
+            st.markdown("#### 📋 전체 점검 이력 상세 표")
+            st.dataframe(
+                df_hist.drop(columns=["표시라벨"]),
+                use_container_width=True,
+                hide_index=True
+            )
+
+# ==============================================================================
+# 탭 4: 거래처 및 다중 기기(모델명/설치위치) 관리 + 철수 기기 삭제
+# ==============================================================================
+with tab4:
     st.subheader("🏢 거래처 및 기기(모델명/설치위치) 등록 · 수정")
     st.caption("한 거래처에 복사기가 여러 대인 경우, 거래처명을 동일하게 적고 '기기 구분'만 다르게 등록하세요.")
 
@@ -536,7 +631,6 @@ with tab3:
         )
         st.dataframe(df_clients, use_container_width=True, hide_index=True)
 
-        # 계약 종료 · 철수 기기 삭제 영역
         st.divider()
         st.subheader("🗑️ 계약 종료 · 철수 기기 삭제")
         st.caption("삭제 시 해당 기기의 계약 정보와 누적 점검 이력이 함께 삭제되며 복구할 수 없습니다.")
@@ -562,9 +656,9 @@ with tab3:
         st.info("등록된 거래처 및 기기가 없습니다.")
 
 # ==============================================================================
-# 탭 4: 공휴일·대체공휴일 확인 및 임시휴무일 추가
+# 탭 5: 공휴일·대체공휴일 확인 및 임시휴무일 추가
 # ==============================================================================
-with tab4:
+with tab5:
     st.subheader("📅 임시공휴일·휴무일 추가 및 휴일 적용 확인")
     with st.form("holiday_form"):
         h_col1, h_col2 = st.columns([1, 2])
