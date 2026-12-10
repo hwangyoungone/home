@@ -75,7 +75,6 @@ def init_db():
     conn = get_conn()
     cur = conn.cursor()
     
-    # 기존 단일 기기 버전 테이블 확인 및 다중 기기(거래처명 + 기기구분) 구조로 안전 마이그레이션
     cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='clients'")
     table_exists = cur.fetchone() is not None
 
@@ -221,7 +220,7 @@ with st.sidebar:
     if uploaded_db is not None:
         with open(DB_PATH, "wb") as f:
             f.write(uploaded_db.getbuffer())
-        init_db()  # 이전 버전 백업 파일 복원 시에도 자동 마이그레이션 수행
+        init_db()
         st.success("복원 완료!")
         st.rerun()
 
@@ -361,7 +360,6 @@ with tab1:
     if dashboard_rows:
         df_dash = pd.DataFrame(dashboard_rows)
 
-        # 거래처별 필터 선택기
         unique_clients = ["전체 거래처 보기"] + sorted(df_dash["거래처명"].unique().tolist())
         selected_filter = st.selectbox("🔍 거래처 필터", unique_clients)
         if selected_filter != "전체 거래처 보기":
@@ -395,7 +393,6 @@ with tab2:
     if not client_rows:
         st.warning("먼저 **[🏢 거래처·기기 등록]** 탭에서 거래처와 복사기를 등록해 주세요.")
     else:
-        # 1단계: 거래처 선택 -> 2단계: 해당 거래처 내 기기(모델/위치) 선택
         company_names = sorted(list({r[1] for r in client_rows}))
         col_sel1, col_sel2 = st.columns(2)
         with col_sel1:
@@ -478,7 +475,7 @@ with tab2:
                         st.rerun()
 
 # ==============================================================================
-# 탭 3: 거래처 및 다중 기기(모델명/설치위치) 관리
+# 탭 3: 거래처 및 다중 기기(모델명/설치위치) 관리 + 철수 기기 삭제
 # ==============================================================================
 with tab3:
     st.subheader("🏢 거래처 및 기기(모델명/설치위치) 등록 · 수정")
@@ -524,14 +521,45 @@ with tab3:
     st.divider()
     st.markdown("**등록된 거래처 및 기기 목록**")
     conn = get_conn()
-    df_clients = pd.read_sql_query("""
-        SELECT name AS 거래처명, device_label AS 기기_모델위치,
-               base_bw AS 흑백기본매수, base_color AS 칼라기본매수,
-               rate_bw AS 흑백초과단가, rate_color AS 칼라초과단가, safety_margin AS 알림잔량기준
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, name, device_label, base_bw, base_color, rate_bw, rate_color, safety_margin
         FROM clients ORDER BY name, device_label
-    """, conn)
+    """)
+    all_devices = cur.fetchall()
     conn.close()
-    st.dataframe(df_clients, use_container_width=True, hide_index=True)
+
+    if all_devices:
+        df_clients = pd.DataFrame(
+            [(r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in all_devices],
+            columns=["거래처명", "기기_모델위치", "흑백기본매수", "칼라기본매수", "흑백초과단가", "칼라초과단가", "알림잔량기준"]
+        )
+        st.dataframe(df_clients, use_container_width=True, hide_index=True)
+
+        # 계약 종료 · 철수 기기 삭제 영역
+        st.divider()
+        st.subheader("🗑️ 계약 종료 · 철수 기기 삭제")
+        st.caption("삭제 시 해당 기기의 계약 정보와 누적 점검 이력이 함께 삭제되며 복구할 수 없습니다.")
+
+        del_options = {f"{r[1]} [{r[2]}]": r[0] for r in all_devices}
+        target_label = st.selectbox("삭제할 거래처 · 기기 선택", list(del_options.keys()), key="del_device_select")
+        confirm_del = st.checkbox(f"⚠️ '{target_label}' 기기 및 모든 점검 이력을 영구 삭제하는 데 동의합니다.")
+
+        if st.button("🗑️ 선택한 거래처 · 기기 영구 삭제", type="primary"):
+            if not confirm_del:
+                st.warning("먼저 위 삭제 동의 체크박스를 선택해 주세요.")
+            else:
+                target_id = del_options[target_label]
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute("DELETE FROM check_logs WHERE client_id = ?", (target_id,))
+                cur.execute("DELETE FROM clients WHERE id = ?", (target_id,))
+                conn.commit()
+                conn.close()
+                st.success(f"'{target_label}' 기기가 목록에서 삭제되었습니다.")
+                st.rerun()
+    else:
+        st.info("등록된 거래처 및 기기가 없습니다.")
 
 # ==============================================================================
 # 탭 4: 공휴일·대체공휴일 확인 및 임시휴무일 추가
