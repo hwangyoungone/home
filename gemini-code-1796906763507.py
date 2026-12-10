@@ -37,6 +37,8 @@ BUILTIN_LUNAR_AND_SUB_HOLIDAYS = {
     "2030-09-11", "2030-09-12", "2030-09-13",
 }
 
+# ★ 접속 비밀번호 설정 (원하는 숫자로 변경 가능)
+APP_PASSWORD = "1234"
 DB_PATH = "copier_rental.db"
 
 # ---------------- 페이지 기본 설정 ----------------
@@ -47,25 +49,74 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# ---------------- DB 연결 및 초기화 ----------------
+# ---------------- 비밀번호 잠금 확인 ----------------
+def check_password():
+    if "authenticated" not in st.session_state:
+        st.session_state.authenticated = False
+
+    if not st.session_state.authenticated:
+        st.title("🔒 복사기 임대 관리 시스템 로그인")
+        pwd = st.text_input("접속 비밀번호를 입력하세요", type="password")
+        if st.button("로그인", type="primary"):
+            if pwd == APP_PASSWORD:
+                st.session_state.authenticated = True
+                st.rerun()
+            else:
+                st.error("비밀번호가 올바르지 않습니다.")
+        st.stop()
+
+check_password()
+
+# ---------------- DB 연결 및 자동 마이그레이션 ----------------
 def get_conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    return conn
+    return sqlite3.connect(DB_PATH, check_same_thread=False)
 
 def init_db():
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS clients (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            base_bw INTEGER DEFAULT 0,
-            base_color INTEGER DEFAULT 0,
-            rate_bw REAL DEFAULT 10,
-            rate_color REAL DEFAULT 100,
-            safety_margin INTEGER DEFAULT 10
-        )
-    """)
+    
+    # 기존 단일 기기 버전 테이블 확인 및 다중 기기(거래처명 + 기기구분) 구조로 안전 마이그레이션
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='clients'")
+    table_exists = cur.fetchone() is not None
+
+    if table_exists:
+        cur.execute("PRAGMA table_info(clients)")
+        cols = [row[1] for row in cur.fetchall()]
+        if "device_label" not in cols:
+            cur.execute("ALTER TABLE clients RENAME TO clients_old")
+            cur.execute("""
+                CREATE TABLE clients (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    device_label TEXT NOT NULL DEFAULT '기본기기',
+                    base_bw INTEGER DEFAULT 0,
+                    base_color INTEGER DEFAULT 0,
+                    rate_bw REAL DEFAULT 10,
+                    rate_color REAL DEFAULT 100,
+                    safety_margin INTEGER DEFAULT 10,
+                    UNIQUE(name, device_label)
+                )
+            """)
+            cur.execute("""
+                INSERT INTO clients (id, name, device_label, base_bw, base_color, rate_bw, rate_color, safety_margin)
+                SELECT id, name, '기본기기', base_bw, base_color, rate_bw, rate_color, safety_margin FROM clients_old
+            """)
+            cur.execute("DROP TABLE clients_old")
+    else:
+        cur.execute("""
+            CREATE TABLE clients (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                device_label TEXT NOT NULL DEFAULT '기본기기',
+                base_bw INTEGER DEFAULT 0,
+                base_color INTEGER DEFAULT 0,
+                rate_bw REAL DEFAULT 10,
+                rate_color REAL DEFAULT 100,
+                safety_margin INTEGER DEFAULT 10,
+                UNIQUE(name, device_label)
+            )
+        """)
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS check_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,34 +204,35 @@ def add_business_days(start_dt, biz_days_to_add, custom_map):
             added += 1
     return curr
 
-# ---------------- 보안 비밀번호(선택) & 사이드바 백업 ----------------
+# ---------------- 사이드바 DB 백업/복원 ----------------
 with st.sidebar:
-    st.header("⚙️ 데이터 백업 및 설정")
-    st.caption("무료 클라우드 재시작 대비용 DB 백업/복원")
+    st.header("⚙️ 데이터 백업 및 복원")
+    st.caption("주기적으로 백업 파일을 폰/PC에 저장해 두시면 안전합니다.")
     if os.path.exists(DB_PATH):
         with open(DB_PATH, "rb") as f:
             st.download_button(
-                label="📥 DB 백업 파일 다운로드",
+                label="📥 DB 백업 다운로드",
                 data=f,
                 file_name=f"copier_backup_{datetime.now().strftime('%Y%m%d')}.db",
                 mime="application/octet-stream",
                 use_container_width=True
             )
-    uploaded_db = st.file_uploader("📤 백업 DB 복원하기 (.db)", type=["db"])
+    uploaded_db = st.file_uploader("📤 백업 DB 복원 (.db)", type=["db"])
     if uploaded_db is not None:
         with open(DB_PATH, "wb") as f:
             f.write(uploaded_db.getbuffer())
-        st.success("DB가 복원되었습니다! 새로고침됩니다.")
+        init_db()  # 이전 버전 백업 파일 복원 시에도 자동 마이그레이션 수행
+        st.success("복원 완료!")
         st.rerun()
 
 # ---------------- 메인 헤더 ----------------
 st.title("🖨️ 복사기 임대 토너 예측 · 청구 정산")
-st.caption("주 5일(월~금) + 설·추석 명절 및 모든 대체공휴일 제외 영업일 기준 | 잔량 10% 도달 시 알림")
+st.caption("주 5일(월~금) + 설·추석 명절 및 모든 대체공휴일 제외 | 잔량 10% 도달 알림 | 초과단가 흑백 10원 / 칼라 100원")
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "📊 예측·정산 현황",
     "📝 현장 점검 입력",
-    "🏢 거래처·단가 관리",
+    "🏢 거래처·기기 등록",
     "📅 공휴일·휴무 관리"
 ])
 
@@ -190,7 +242,10 @@ tab1, tab2, tab3, tab4 = st.tabs([
 with tab1:
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT id, name, base_bw, base_color, rate_bw, rate_color, safety_margin FROM clients ORDER BY name")
+    cur.execute("""
+        SELECT id, name, device_label, base_bw, base_color, rate_bw, rate_color, safety_margin 
+        FROM clients ORDER BY name, device_label
+    """)
     clients = cur.fetchall()
     custom_map = get_custom_holidays_map()
 
@@ -198,16 +253,18 @@ with tab1:
     urgent_alerts = []
 
     for c in clients:
-        cid, name, base_bw, base_col, rate_bw, rate_col, margin = c
+        cid, name, dev_label, base_bw, base_col, rate_bw, rate_col, margin = c
+        display_title = f"{name} [{dev_label}]"
+
         cur.execute("""
             SELECT check_date, cnt_bw, cnt_color, toner_k, toner_c, toner_m, toner_y 
-            FROM check_logs WHERE client_id = ? ORDER BY check_date DESC LIMIT 2
+            FROM check_logs WHERE client_id = ? ORDER BY check_date DESC, id DESC LIMIT 2
         """, (cid,))
         logs = cur.fetchall()
 
         if not logs:
             dashboard_rows.append({
-                "상태": "점검필요", "거래처명": name, "최근점검일": "-",
+                "상태": "점검필요", "거래처명": name, "기기(모델/위치)": dev_label, "최근점검일": "-",
                 "흑백사용(매)": 0, "칼라사용(매)": 0, "초과금액(원)": 0,
                 "K(검정)": "-", "C(파랑)": "-", "M(빨강)": "-", "Y(노랑)": "-",
                 "예상방문일": "-"
@@ -222,12 +279,12 @@ with tab1:
             low_colors = [f"{cname}({val}%)" for cname, val in colors if val <= margin]
             if low_colors:
                 status = "🚨 10%이하"
-                urgent_alerts.append(f"**{name}**: {', '.join(low_colors)} 잔량 {margin}% 이하 도달!")
+                urgent_alerts.append(f"**{display_title}**: {', '.join(low_colors)} 잔량 {margin}% 이하 도달!")
             else:
                 status = "1회차기준"
 
             dashboard_rows.append({
-                "상태": status, "거래처명": name, "최근점검일": curr[0],
+                "상태": status, "거래처명": name, "기기(모델/위치)": dev_label, "최근점검일": curr[0],
                 "흑백사용(매)": f"누적 {curr[1]:,}", "칼라사용(매)": f"누적 {curr[2]:,}", "초과금액(원)": 0,
                 "K(검정)": f"{curr[3]}%", "C(파랑)": f"{curr[4]}%", "M(빨강)": f"{curr[5]}%", "Y(노랑)": f"{curr[6]}%",
                 "예상방문일": "추이대기"
@@ -288,26 +345,33 @@ with tab1:
                 status = "✅ 정상"
 
         if low_details:
-            urgent_alerts.append(f"**{name}** (예상방문: `{visit_str}`) → {', '.join(low_details)}")
+            urgent_alerts.append(f"**{display_title}** (예상방문: `{visit_str}`) → {', '.join(low_details)}")
 
         dashboard_rows.append({
-            "상태": status, "거래처명": name, "최근점검일": curr[0],
+            "상태": status, "거래처명": name, "기기(모델/위치)": dev_label, "최근점검일": curr[0],
             "흑백사용(매)": f"{bw_used:,}", "칼라사용(매)": f"{col_used:,}", "초과금액(원)": f"{total_extra:,}",
             "K(검정)": toner_strs[0], "C(파랑)": toner_strs[1], "M(빨강)": toner_strs[2], "Y(노랑)": toner_strs[3],
             "예상방문일": visit_str
         })
     conn.close()
 
-    # 긴급 알림 배너 표시
     if urgent_alerts:
-        st.error("🔔 **토너 잔량 10% 도달 및 임박 거래처 알림**\n\n" + "\n\n".join(urgent_alerts))
+        st.error("🔔 **토너 잔량 10% 도달 및 임박 기기 알림**\n\n" + "\n\n".join(urgent_alerts))
 
     if dashboard_rows:
         df_dash = pd.DataFrame(dashboard_rows)
-        st.dataframe(df_dash, use_container_width=True, hide_index=True)
 
-        # 엑셀/CSV 다운로드 버튼
-        csv_data = df_dash.to_csv(index=False).encode("utf-8-sig")
+        # 거래처별 필터 선택기
+        unique_clients = ["전체 거래처 보기"] + sorted(df_dash["거래처명"].unique().tolist())
+        selected_filter = st.selectbox("🔍 거래처 필터", unique_clients)
+        if selected_filter != "전체 거래처 보기":
+            df_view = df_dash[df_dash["거래처명"] == selected_filter]
+        else:
+            df_view = df_dash
+
+        st.dataframe(df_view, use_container_width=True, hide_index=True)
+
+        csv_data = df_view.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             label="📊 정산·예측 현황 엑셀(CSV) 다운로드",
             data=csv_data,
@@ -315,63 +379,71 @@ with tab1:
             mime="text/csv"
         )
     else:
-        st.info("등록된 거래처가 없습니다. **[🏢 거래처·단가 관리]** 탭에서 거래처를 먼저 등록해 주세요.")
+        st.info("등록된 거래처 및 기기가 없습니다. **[🏢 거래처·기기 등록]** 탭에서 먼저 등록해 주세요.")
 
 # ==============================================================================
-# 탭 2: 현장 점검 데이터 입력 (모바일 터치 최적화)
+# 탭 2: 현장 점검 데이터 입력 (2단계: 거래처 -> 기기 선택)
 # ==============================================================================
 with tab2:
     st.subheader("📝 정기 점검 수치 입력")
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute("SELECT id, name, safety_margin FROM clients ORDER BY name")
-    client_list = cur.fetchall()
+    cur.execute("SELECT id, name, device_label, safety_margin FROM clients ORDER BY name, device_label")
+    client_rows = cur.fetchall()
     conn.close()
 
-    if not client_list:
-        st.warning("먼저 **[🏢 거래처·단가 관리]** 탭에서 거래처를 등록해 주세요.")
+    if not client_rows:
+        st.warning("먼저 **[🏢 거래처·기기 등록]** 탭에서 거래처와 복사기를 등록해 주세요.")
     else:
-        client_dict = {row[1]: (row[0], row[2]) for row in client_list}
-        selected_name = st.selectbox("거래처 선택", list(client_dict.keys()))
+        # 1단계: 거래처 선택 -> 2단계: 해당 거래처 내 기기(모델/위치) 선택
+        company_names = sorted(list({r[1] for r in client_rows}))
+        col_sel1, col_sel2 = st.columns(2)
+        with col_sel1:
+            sel_company = st.selectbox("1️⃣ 거래처 선택", company_names)
 
-        # 선택한 거래처의 직전 점검 기록 참고용 표시
-        cid, margin = client_dict[selected_name]
+        company_devices = {r[2]: (r[0], r[3]) for r in client_rows if r[1] == sel_company}
+        with col_sel2:
+            sel_device = st.selectbox("2️⃣ 기기(모델명/설치위치) 선택", list(company_devices.keys()))
+
+        cid, margin = company_devices[sel_device]
+        full_label = f"{sel_company} [{sel_device}]"
+
         conn = get_conn()
         cur = conn.cursor()
         cur.execute("""
-            SELECT check_date, cnt_bw, cnt_color, toner_k, toner_c, toner_m, toner_y
-            FROM check_logs WHERE client_id = ? ORDER BY check_date DESC LIMIT 1
+            SELECT id, check_date, cnt_bw, cnt_color, toner_k, toner_c, toner_m, toner_y
+            FROM check_logs WHERE client_id = ? ORDER BY check_date DESC, id DESC LIMIT 5
         """, (cid,))
-        last_log = cur.fetchone()
+        recent_logs = cur.fetchall()
         conn.close()
 
+        last_log = recent_logs[0] if recent_logs else None
         if last_log:
             st.info(
-                f"📌 **직전 점검 ({last_log[0]})**: 흑백 `{last_log[1]:,}` / 칼라 `{last_log[2]:,}` | "
-                f"토너 K:`{last_log[3]}%` C:`{last_log[4]}%` M:`{last_log[5]}%` Y:`{last_log[6]}%`"
+                f"📌 **[{full_label}] 직전 점검 ({last_log[1]})**: 흑백 `{last_log[2]:,}` / 칼라 `{last_log[3]:,}` | "
+                f"토너 K:`{last_log[4]}%` C:`{last_log[5]}%` M:`{last_log[6]}%` Y:`{last_log[7]}%`"
             )
 
         with st.form("check_input_form", clear_on_submit=True):
             check_dt = st.date_input("점검 일자", value=datetime.now())
             col1, col2 = st.columns(2)
             with col1:
-                in_bw = st.number_input("현재 흑백 총 카운터", min_value=0, step=1, value=last_log[1] if last_log else 0)
+                in_bw = st.number_input("현재 흑백 총 카운터", min_value=0, step=1, value=last_log[2] if last_log else 0)
             with col2:
-                in_col = st.number_input("현재 칼라 총 카운터", min_value=0, step=1, value=last_log[2] if last_log else 0)
+                in_col = st.number_input("현재 칼라 총 카운터", min_value=0, step=1, value=last_log[3] if last_log else 0)
 
             st.markdown("**색상별 토너 잔량 (%)**")
             c1, c2, c3, c4 = st.columns(4)
             with c1:
-                tk = st.number_input("K (검정) %", min_value=0, max_value=100, step=1, value=last_log[3] if last_log else 100)
+                tk = st.number_input("K (검정) %", min_value=0, max_value=100, step=1, value=last_log[4] if last_log else 100)
             with c2:
-                tc = st.number_input("C (파랑) %", min_value=0, max_value=100, step=1, value=last_log[4] if last_log else 100)
+                tc = st.number_input("C (파랑) %", min_value=0, max_value=100, step=1, value=last_log[5] if last_log else 100)
             with c3:
-                tm = st.number_input("M (빨강) %", min_value=0, max_value=100, step=1, value=last_log[5] if last_log else 100)
+                tm = st.number_input("M (빨강) %", min_value=0, max_value=100, step=1, value=last_log[6] if last_log else 100)
             with c4:
-                ty = st.number_input("Y (노랑) %", min_value=0, max_value=100, step=1, value=last_log[6] if last_log else 100)
+                ty = st.number_input("Y (노랑) %", min_value=0, max_value=100, step=1, value=last_log[7] if last_log else 100)
 
-            submitted = st.form_submit_button("💾 점검 데이터 저장하기", use_container_width=True, type="primary")
-            if submitted:
+            if st.form_submit_button("💾 점검 데이터 저장하기", use_container_width=True, type="primary"):
                 conn = get_conn()
                 cur = conn.cursor()
                 cur.execute("""
@@ -381,23 +453,44 @@ with tab2:
                 conn.commit()
                 conn.close()
 
-                low_items = []
-                for cname, val in [("K(검정)", tk), ("C(파랑)", tc), ("M(빨강)", tm), ("Y(노랑)", ty)]:
-                    if val <= margin:
-                        low_items.append(f"{cname} {val}%")
-
+                low_items = [f"{cn} {v}%" for cn, v in [("K(검정)", tk), ("C(파랑)", tc), ("M(빨강)", tm), ("Y(노랑)", ty)] if v <= margin]
                 if low_items:
-                    st.error(f"🚨 저장 완료! [{selected_name}] 아래 토너가 10% 이하입니다: {', '.join(low_items)}")
+                    st.error(f"🚨 저장 완료! [{full_label}] 아래 토너가 10% 이하입니다: {', '.join(low_items)}")
                 else:
-                    st.success(f"✅ [{selected_name}] 점검 데이터가 저장되었습니다!")
+                    st.success(f"✅ [{full_label}] 점검 데이터가 저장되었습니다!")
+                st.rerun()
+
+        if recent_logs:
+            st.divider()
+            st.markdown(f"**[{full_label}] 최근 점검 이력 (오입력 삭제 가능)**")
+            for log in recent_logs:
+                lid, ldate, lbw, lcol, lk, lc, lm, ly = log
+                r_col1, r_col2 = st.columns([4, 1])
+                with r_col1:
+                    st.text(f"• {ldate} | 흑백:{lbw:,} / 칼라:{lcol:,} | K:{lk}% C:{lc}% M:{lm}% Y:{ly}%")
+                with r_col2:
+                    if st.button("🗑️ 삭제", key=f"del_log_{lid}"):
+                        conn = get_conn()
+                        cur = conn.cursor()
+                        cur.execute("DELETE FROM check_logs WHERE id = ?", (lid,))
+                        conn.commit()
+                        conn.close()
+                        st.rerun()
 
 # ==============================================================================
-# 탭 3: 거래처 및 계약 단가 관리
+# 탭 3: 거래처 및 다중 기기(모델명/설치위치) 관리
 # ==============================================================================
 with tab3:
-    st.subheader("🏢 신규 거래처 등록 및 계약 단가 수정")
+    st.subheader("🏢 거래처 및 기기(모델명/설치위치) 등록 · 수정")
+    st.caption("한 거래처에 복사기가 여러 대인 경우, 거래처명을 동일하게 적고 '기기 구분'만 다르게 등록하세요.")
+
     with st.form("client_form"):
-        c_name = st.text_input("거래처명 (기존 거래처명 입력 시 조건 수정)")
+        c_col1, c_col2 = st.columns(2)
+        with c_col1:
+            c_name = st.text_input("거래처명 (예: (주)한국상사)")
+        with c_col2:
+            d_label = st.text_input("기기 구분 - 모델명/설치위치 (예: 1층 사무실 / 신도리코 D450)", value="기본기기")
+
         col1, col2 = st.columns(2)
         with col1:
             b_bw = st.number_input("기본 제공 매수 (흑백)", min_value=0, step=100, value=3000)
@@ -407,34 +500,35 @@ with tab3:
             r_col = st.number_input("초과 장당 단가 (칼라/원)", min_value=0.0, step=10.0, value=100.0)
         s_margin = st.number_input("토너 교체 알림 기준 잔량 (%)", min_value=1, max_value=50, value=10)
 
-        if st.form_submit_button("➕ 거래처 저장 / 수정", use_container_width=True):
-            if not c_name.strip():
-                st.warning("거래처명을 입력하세요.")
+        if st.form_submit_button("➕ 거래처 · 기기 저장 / 조건 수정", use_container_width=True):
+            if not c_name.strip() or not d_label.strip():
+                st.warning("거래처명과 기기 구분(모델명/설치위치)을 모두 입력하세요.")
             else:
                 conn = get_conn()
                 cur = conn.cursor()
                 cur.execute("""
-                    INSERT INTO clients (name, base_bw, base_color, rate_bw, rate_color, safety_margin)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(name) DO UPDATE SET
+                    INSERT INTO clients (name, device_label, base_bw, base_color, rate_bw, rate_color, safety_margin)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(name, device_label) DO UPDATE SET
                         base_bw=excluded.base_bw,
                         base_color=excluded.base_color,
                         rate_bw=excluded.rate_bw,
                         rate_color=excluded.rate_color,
                         safety_margin=excluded.safety_margin
-                """, (c_name.strip(), b_bw, b_col, r_bw, r_col, s_margin))
+                """, (c_name.strip(), d_label.strip(), b_bw, b_col, r_bw, r_col, s_margin))
                 conn.commit()
                 conn.close()
-                st.success(f"거래처 [{c_name.strip()}] 정보가 저장되었습니다.")
+                st.success(f"[{c_name.strip()} - {d_label.strip()}] 정보가 저장되었습니다.")
                 st.rerun()
 
     st.divider()
-    st.markdown("**등록된 거래처 목록**")
+    st.markdown("**등록된 거래처 및 기기 목록**")
     conn = get_conn()
     df_clients = pd.read_sql_query("""
-        SELECT name AS 거래처명, base_bw AS 흑백기본매수, base_color AS 칼라기본매수,
+        SELECT name AS 거래처명, device_label AS 기기_모델위치,
+               base_bw AS 흑백기본매수, base_color AS 칼라기본매수,
                rate_bw AS 흑백초과단가, rate_color AS 칼라초과단가, safety_margin AS 알림잔량기준
-        FROM clients ORDER BY name
+        FROM clients ORDER BY name, device_label
     """, conn)
     conn.close()
     st.dataframe(df_clients, use_container_width=True, hide_index=True)
@@ -460,7 +554,6 @@ with tab4:
             st.success(f"{h_dt.strftime('%Y-%m-%d')} 휴무일이 등록되었습니다.")
             st.rerun()
 
-    # 올해·내년 평일 중 제외되는 공휴일 및 대체공휴일 목록 출력
     curr_year = datetime.now().year
     custom_map = get_custom_holidays_map()
     hol_list = []
