@@ -332,4 +332,4 @@ with tab1:
     else:
         col_f1, col_f2 = st.columns([2, 3])
         with col_f1:
-            unique_client_names = sorted(clients_df["client_name"].unique().tolist(), key=
+            unique_client_names = sorted(clients_df["client_name"].unique().tolist(), key=korean_sort_key)
